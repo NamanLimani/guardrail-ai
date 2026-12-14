@@ -1,70 +1,42 @@
-# from sentence_transformers import SentenceTransformer
-
-# class EmbeddingEngine:
-#     def __init__(self):
-#         # We use "all-MiniLM-L6-v2". It's small, fast, and very accurate.
-#         # It maps sentences to a 384-dimensional dense vector space.
-#         print("--- RAG: Loading AI Model (this happens once)... ---")
-#         self.model = SentenceTransformer('all-MiniLM-L6-v2')
-#         print("--- RAG: Model Loaded. ---")
-
-#     def generate_embedding(self, text: str) -> list[float]:
-#         """
-#         Converts text into a list of floating point numbers (Vector).
-#         """
-#         # The model expects a list of sentences, but we can pass a single string.
-#         # .tolist() converts the numpy array to a standard Python list.
-#         embedding = self.model.encode(text).tolist()
-#         return embedding
-
-# # Create a singleton instance
-# embedding_engine = EmbeddingEngine()
-
-
 import os
-import requests
 import time
+import requests
+
 
 class EmbeddingEngine:
+    DIM = 384
+
     def __init__(self):
         self.hf_token = os.getenv("HF_TOKEN")
-        # THE FIX: The official pipeline URL announced by the Hugging Face maintainers
-        self.api_url = "https://router.huggingface.co/hf-inference/models/sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
+        self.api_url = (
+            "https://router.huggingface.co/hf-inference/models/"
+            "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
+        )
         self.headers = {"Authorization": f"Bearer {self.hf_token}"}
-        print("--- RAG: Configured for Official HF Feature Extraction ---")
+        print(f"--- RAG: HF_TOKEN present: {bool(self.hf_token)} ---")
 
     def generate_embedding(self, text: str) -> list[float]:
         if not self.hf_token:
-            return [0.0] * 384
+            raise RuntimeError("HF_TOKEN is not set")
 
-        # Wrap the text in a list, which is what the pipeline strictly requires
-        payload = {"inputs": [text]}
-
-        try:
+        for _ in range(3):
             response = requests.post(
-                self.api_url, 
-                headers=self.headers, 
-                json=payload,
-                timeout=15
+                self.api_url, headers=self.headers, json={"inputs": [text]}, timeout=30
             )
-            
-            if response.status_code == 503:
-                print("RAG: Model is loading, waiting 5s...")
+            if response.status_code == 503:  # model loading
                 time.sleep(5)
-                return self.generate_embedding(text)
+                continue
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"HF embeddings error {response.status_code}: {response.text[:300]}"
+                )
+            result = response.json()
+            vec = result[0] if result and isinstance(result[0], list) else result
+            if len(vec) != self.DIM or not any(vec):
+                raise RuntimeError(f"Bad embedding returned (len={len(vec)})")
+            return vec
 
-            if response.status_code == 200:
-                result = response.json()
-                # The API returns a nested list: [[0.1, 0.2, ...]]
-                if isinstance(result, list) and isinstance(result[0], list):
-                     return result[0] 
-                return result
-            else:
-                print(f"RAG API Error ({response.status_code}): {response.text}")
-                return [0.0] * 384
-                
-        except Exception as e:
-            print(f"RAG Request Failed: {e}")
-            return [0.0] * 384
+        raise RuntimeError("HF embeddings model still loading after retries")
+
 
 embedding_engine = EmbeddingEngine()

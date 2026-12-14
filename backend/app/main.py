@@ -3,7 +3,7 @@ from fastapi import FastAPI, Depends
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import select
 from app.db import init_db, get_session
-from app.models import User  
+from app.models import User
 # from app.core.security import get_password_hash
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlmodel import select
@@ -19,7 +19,7 @@ import shutil
 import os
 from fastapi import UploadFile, File
 import uuid
-from app.models import Document # Make sure Document is imported!
+from app.models import Document  # Make sure Document is imported!
 from fastapi import BackgroundTasks
 from app.core.parser import extract_text_from_pdf
 from app.db import async_session
@@ -35,9 +35,9 @@ from app.core.ner import ner_redactor
 import os
 from pydantic import BaseModel
 from app.auth import (
-    get_password_hash, 
-    verify_password, 
-    create_access_token, 
+    get_password_hash,
+    verify_password,
+    create_access_token,
     verify_google_token  # <--- The new function!
 )
 
@@ -46,11 +46,10 @@ class GoogleAuthRequest(BaseModel):
     token: str
 
 
-
-
 # This tells FastAPI: "The client should send the token in the Header as 'Bearer <token>'"
 # The tokenUrl="token" tells Swagger UI where to go to get the token.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+
 
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
@@ -61,7 +60,7 @@ async def get_current_user(
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    
+
     try:
         # 1. Decode the Token
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
@@ -70,64 +69,66 @@ async def get_current_user(
             raise credentials_exception
     except PyJWTError:
         raise credentials_exception
-    
+
     # 2. Find the User in DB
     query = select(User).where(User.email == email)
     result = await session.exec(query)
     user = result.first()
-    
+
     if user is None:
         raise credentials_exception
-        
+
     return user
 
 
 async def process_document(doc_id: uuid.UUID, file_path: str, session_factory):
     print(f"Processing document {doc_id}...")
-    
+
     # 1. Extract
     raw_text = extract_text_from_pdf(file_path)
-    
+
     status = "failed"
     clean_text = ""
     doc_vector = None
     risk_score = 0  # <--- Initialize Risk Score
-    
+
     if raw_text:
         try:
             # 2. Redact & Count Stats (The NER Update)
             # ner_redactor.redact now returns (text, stats_dict)
-            clean_text, stats = ner_redactor.redact(raw_text) 
-            
-            status = "completed"
-            
-            # 3. Calculate Risk Score
-            # High Risk (10 pts): SSN, Credit Cards
-            # Low Risk (1 pt): Names, Emails, Orgs
+            clean_text, stats = ner_redactor.redact(raw_text)
+
             # 3. Calculate Risk Score
             # CRITICAL (Instant High Risk)
             critical_score = (stats.get("SSN", 0) * 100) + \
                              (stats.get("CREDIT_CARD", 0) * 100)
-            
+
             # SENSITIVE (Medium Risk)
             sensitive_score = (stats.get("EMAIL", 0) * 10) + \
-                              (stats.get("PHONE", 0) * 10) # If you add phone later
-            
+                              (stats.get("PHONE", 0) * 10)  # If you add phone later
+
             # CONTEXT (Low Risk - weighted very low)
             context_score = (stats.get("PER", 0) * 1) + \
                             (stats.get("ORG", 0) * 0.5) + \
                             (stats.get("LOC", 0) * 0.5)
-                            
+
             risk_score = int(critical_score + sensitive_score + context_score)
-            
+
             # 4. Vectorize
             # Vectorize the FIRST 1000 characters (Context Window)
+            # This now raises an error if the embedding API fails
             doc_vector = embedding_engine.generate_embedding(clean_text[:1000])
-            
+
+            # Only mark as completed once BOTH redaction and embedding succeeded
+            status = "completed"
+
         except Exception as e:
             print(f"--- PROCESSING ERROR: {e} ---")
             status = "failed"
-    
+            clean_text = ""  # never keep partially processed text
+            doc_vector = None
+            risk_score = 0
+
     # 5. Update DB
     async with session_factory() as session:
         # Re-fetch the doc using the new session
@@ -137,10 +138,10 @@ async def process_document(doc_id: uuid.UUID, file_path: str, session_factory):
             doc.status = status
             doc.vector = doc_vector
             doc.risk_score = risk_score  # <--- Save the Score
-            
+
             session.add(doc)
             await session.commit()
-            print(f"Document {doc_id} processed. Risk Score: {risk_score}")
+            print(f"Document {doc_id} processed. Status: {status}. Risk Score: {risk_score}")
 
 
 @asynccontextmanager
@@ -149,6 +150,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     yield
     print("Shutdown: Closing connections...")
+
 
 # 1. Initialize the App ONCE here
 app = FastAPI(title="GuardRail AI API", version="0.1.0", lifespan=lifespan)
@@ -159,38 +161,39 @@ origins = origins_str.split(",")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins, 
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-
 class ChatRequest(BaseModel):
     query: str
-    history: List[Dict[str, str]] = [] # List of {"role": "user", "content": "..."}
+    history: List[Dict[str, str]] = []  # List of {"role": "user", "content": "..."}
 
 
 @app.get("/")
 async def health_check():
     return {"status": "active", "message": "GuardRail AI is online"}
 
+
 # 2. POST endpoint to create a user
 @app.post("/users/")
 async def create_user(user: User, session: AsyncSession = Depends(get_session)):
     """
-    Creates a new user. 
+    Creates a new user.
     Hashes the password before saving to DB.
     """
     # 1. Hash the password (The most important line)
     # We take the plain text 'secret123' the user sent, and overwrite it with the hash.
     user.password_hash = get_password_hash(user.password_hash)
-    
+
     session.add(user)
     await session.commit()
     await session.refresh(user)
     return user
+
 
 # 3. GET endpoint to list all users
 @app.get("/users/")
@@ -233,7 +236,7 @@ async def login_for_access_token(
 async def google_login(request: GoogleAuthRequest, session: AsyncSession = Depends(get_session)):
     # 1. Verify the token with Google
     google_user = verify_google_token(request.token)
-    
+
     if not google_user:
         raise HTTPException(status_code=400, detail="Invalid Google Token")
 
@@ -247,7 +250,7 @@ async def google_login(request: GoogleAuthRequest, session: AsyncSession = Depen
         user = User(
             email=email,
             full_name=google_user["name"],
-            password_hash=None, # Google users have no password
+            password_hash=None,  # Google users have no password
             role="user",
             auth_provider="google"
         )
@@ -261,7 +264,7 @@ async def google_login(request: GoogleAuthRequest, session: AsyncSession = Depen
         data={"sub": user.email, "role": user.role},
         expires_delta=timedelta(minutes=60)
     )
-    
+
     return {"access_token": access_token, "token_type": "bearer"}
 
 
@@ -273,7 +276,9 @@ async def read_users_me(current_user: User = Depends(get_current_user)):
     """
     return current_user
 
+
 UPLOAD_DIR = "uploads"
+
 
 @app.post("/upload/")
 async def upload_document(
@@ -284,15 +289,15 @@ async def upload_document(
 ):
     # 1. Generate the ID first
     file_id = uuid.uuid4()
-    
+
     # 2. Setup the path (Inside the function is safer!)
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(UPLOAD_DIR, f"{file_id}_{file.filename}")
-    
+
     # 3. Save the file
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-        
+
     # --- DEBUG: Print what we just saved ---
     saved_size = os.path.getsize(file_path)
     print(f"--- UPLOAD DEBUG: Saved '{file.filename}' to '{file_path}'")
@@ -303,20 +308,20 @@ async def upload_document(
     doc = Document(
         id=file_id,
         filename=file.filename,
-        file_size=saved_size, # Use the actual saved size
+        file_size=saved_size,  # Use the actual saved size
         content_type=file.content_type,
         file_path=file_path,
         user_id=current_user.id,
         status="processing"
     )
-    
+
     session.add(doc)
     await session.commit()
     await session.refresh(doc)
-    
+
     # 5. Trigger Background Task
     background_tasks.add_task(process_document, doc.id, file_path, async_session)
-    
+
     return {"message": "Upload started", "document_id": doc.id, "status": "processing"}
 
 
@@ -339,6 +344,7 @@ async def get_document(doc_id: uuid.UUID, session: AsyncSession = Depends(get_se
     doc = await session.get(Document, doc_id)
     return doc
 
+
 @app.delete("/documents/{doc_id}")
 async def delete_document(
     doc_id: uuid.UUID,
@@ -350,26 +356,21 @@ async def delete_document(
     """
     # 1. Find the document
     doc = await session.get(Document, doc_id)
-    
+
     # 2. Ensure it belongs to the logged-in user
     if not doc or doc.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Document not found")
-    
+
     # 3. Delete the physical file from the server
     if os.path.exists(doc.file_path):
         os.remove(doc.file_path)
-        
+
     # 4. Delete the database record
     await session.delete(doc)
     await session.commit()
-    
+
     return {"message": f"Document {doc.filename} successfully deleted."}
 
-# def cosine_similarity(vec1, vec2):
-#     """
-#     Returns a score between 0 (different) and 1 (identical).
-#     """
-#     return np.dot(vec1, vec2) / (np.linalg.norm(vec1) * np.linalg.norm(vec2))
 
 def cosine_similarity(vec1, vec2):
     """
@@ -377,12 +378,13 @@ def cosine_similarity(vec1, vec2):
     """
     norm1 = np.linalg.norm(vec1)
     norm2 = np.linalg.norm(vec2)
-    
+
     # Safety Net: Prevent Division by Zero if the API ever fails!
     if norm1 == 0 or norm2 == 0:
         return 0.0
-        
+
     return float(np.dot(vec1, vec2) / (norm1 * norm2))
+
 
 @app.post("/search/")
 async def search_documents(
@@ -394,28 +396,32 @@ async def search_documents(
     Semantic Search: Finds the document most relevant to your question.
     """
     # 1. Convert User's Question to a Vector
-    query_vector = embedding_engine.generate_embedding(query)
-    
+    try:
+        query_vector = embedding_engine.generate_embedding(query)
+    except Exception as e:
+        print(f"--- EMBEDDING FAILED (search): {e} ---")
+        raise HTTPException(status_code=502, detail="Embedding service unavailable")
+
     # 2. Get All User's Documents
     # (In production, we would let the DB do this math, but Python is fine for <1000 docs)
     result = await session.exec(select(Document).where(Document.user_id == current_user.id))
     docs = result.all()
-    
+
     results = []
     for doc in docs:
         if doc.vector:
             # 3. Calculate "Closeness" Score
             score = cosine_similarity(query_vector, doc.vector)
-            if score > 0.01: # Filter out irrelevant noise
+            if score > 0.01:  # Filter out irrelevant noise
                 results.append({
                     "filename": doc.filename,
                     "score": float(score),
                     "preview": doc.text_content[:200] + "..."
                 })
-    
+
     # 4. Sort by Highest Score
     results.sort(key=lambda x: x["score"], reverse=True)
-    
+
     return results
 
 
@@ -426,10 +432,15 @@ async def chat_with_documents(
     session: AsyncSession = Depends(get_session)
 ):
     # 1. Vector Search
-    query_vector = embedding_engine.generate_embedding(request.query)
+    try:
+        query_vector = embedding_engine.generate_embedding(request.query)
+    except Exception as e:
+        print(f"--- EMBEDDING FAILED (chat): {e} ---")
+        raise HTTPException(status_code=502, detail="Embedding service unavailable")
+
     result = await session.exec(select(Document).where(Document.user_id == current_user.id))
     docs = result.all()
-    
+
     # Calculate Scores
     scored_docs = []
     for doc in docs:
@@ -441,25 +452,26 @@ async def chat_with_documents(
                     "score": round(score, 4),
                     "text": doc.text_content
                 })
-    
+
     # Sort by Score
     scored_docs.sort(key=lambda x: x["score"], reverse=True)
-    
+
     # 2. Select Top 3
     top_docs = scored_docs[:3]
     context_text = "\n\n---\n\n".join([d["text"] for d in top_docs]) if top_docs else ""
-    
+
     # 3. Prepare Debug Data (This is what we will show in the UI)
     debug_payload = {
         "context_sent_to_llm": context_text,
         "vector_matches": [{"filename": d["filename"], "score": d["score"]} for d in top_docs]
     }
-    
+
     # 4. Return Streaming Response (Passing the debug data!)
     return StreamingResponse(
         chat_engine.generate_streaming_answer(request.query, context_text, request.history, debug_payload),
-        media_type="application/x-ndjson" # New Line Delimited JSON
+        media_type="application/x-ndjson"  # New Line Delimited JSON
     )
+
 
 @app.post("/transcribe/")
 async def transcribe_audio(file: UploadFile = File(...)):
@@ -468,7 +480,7 @@ async def transcribe_audio(file: UploadFile = File(...)):
     """
     # 1. Force the extension to .wav so Groq accepts it
     temp_filename = f"temp_{uuid.uuid4()}.wav"
-    
+
     try:
         # 2. Save the file
         with open(temp_filename, "wb") as buffer:
@@ -477,7 +489,7 @@ async def transcribe_audio(file: UploadFile = File(...)):
         # 3. Send to Groq
         text = chat_engine.transcribe_audio(temp_filename)
         return {"text": text}
-        
+
     finally:
         # 4. Cleanup (Always delete the temp file, even if it crashes!)
         if os.path.exists(temp_filename):

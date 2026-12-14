@@ -8,7 +8,7 @@ class ChatEngine:
         # It automatically picks up GROQ_API_KEY from the environment variables
         self.client = Groq()
         # We use Llama3-8b-8192 which is fast and free on Groq
-        self.model = "llama-3.3-70b-versatile"
+        self.model = "openai/gpt-oss-120b"
 
 
     def generate_streaming_answer(self, query: str, context: str, history: list = [], debug_data: dict = None):

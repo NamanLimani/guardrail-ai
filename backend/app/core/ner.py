@@ -18,32 +18,27 @@ class NERRedactor:
         safe_text = text[:2500] 
 
         spans_to_redact = []
-        if self.hf_token:
-            try:
-                payload = {
-                    "inputs": safe_text, 
-                    "parameters": {"aggregation_strategy": "simple"}
-                }
-                response = requests.post(self.api_url, headers=self.headers, json=payload, timeout=20)
-                
-                if response.status_code == 503:
-                    print("NER: Model loading, waiting 5s...")
-                    time.sleep(5)
-                    return self.redact(text)
+        if not self.hf_token:
+            raise RuntimeError("HF_TOKEN is not set - refusing to store unredacted text")
 
-                if response.status_code == 200:
-                    ner_results = response.json()
-                    for entity in ner_results:
-                        label = entity.get('entity_group', entity.get('entity', ''))
-                        label = label.replace('B-', '').replace('I-', '')
-                        
-                        if label in ['PER', 'ORG', 'LOC']:
-                            spans_to_redact.append((entity['start'], entity['end'], label))
-                            stats[label] += 1
-                else:
-                    print(f"NER API Error: {response.status_code} - {response.text}")
-            except Exception as e:
-                print(f"NER Request Failed: {e}")
+        payload = {"inputs": safe_text, "parameters": {"aggregation_strategy": "simple"}}
+        response = None
+        for _ in range(3):
+            response = requests.post(self.api_url, headers=self.headers, json=payload, timeout=30)
+            if response.status_code == 503:  # model loading
+                time.sleep(5)
+                continue
+            break
+
+        if response.status_code != 200:
+            raise RuntimeError(f"NER API error {response.status_code}: {response.text[:300]}")
+
+        for entity in response.json():
+            label = entity.get('entity_group', entity.get('entity', ''))
+            label = label.replace('B-', '').replace('I-', '')
+            if label in ['PER', 'ORG', 'LOC']:
+                spans_to_redact.append((entity['start'], entity['end'], label))
+                stats[label] += 1
 
         spans_to_redact.sort(key=lambda x: x[0], reverse=True)
         

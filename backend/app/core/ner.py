@@ -3,29 +3,35 @@ import requests
 import re
 import time
 
+
 class NERRedactor:
     def __init__(self):
         self.hf_token = os.getenv("HF_TOKEN")
         self.api_url = "https://router.huggingface.co/hf-inference/models/dslim/bert-base-NER"
         self.headers = {"Authorization": f"Bearer {self.hf_token}"}
-        print("--- NER: Configured for Hugging Face Cloud Inference ---")
+        print(f"--- NER: Configured for Hugging Face Cloud Inference (HF_TOKEN present: {bool(self.hf_token)}) ---")
 
     def redact(self, text: str):
         # Added URL to the stats tracker
         stats = {"PER": 0, "ORG": 0, "LOC": 0, "SSN": 0, "CREDIT_CARD": 0, "EMAIL": 0, "URL": 0}
-        
-        # We process the first 2500 characters to capture more of the resume
-        safe_text = text[:2500] 
 
-        spans_to_redact = []
+        # We process the first 2500 characters to capture more of the resume
+        safe_text = text[:2500]
+
+        # FAIL CLOSED: never store text that was not run through the NER model
         if not self.hf_token:
             raise RuntimeError("HF_TOKEN is not set - refusing to store unredacted text")
 
-        payload = {"inputs": safe_text, "parameters": {"aggregation_strategy": "simple"}}
+        payload = {
+            "inputs": safe_text,
+            "parameters": {"aggregation_strategy": "simple"}
+        }
+
         response = None
         for _ in range(3):
             response = requests.post(self.api_url, headers=self.headers, json=payload, timeout=30)
-            if response.status_code == 503:  # model loading
+            if response.status_code == 503:
+                print("NER: Model loading, waiting 5s...")
                 time.sleep(5)
                 continue
             break
@@ -33,26 +39,28 @@ class NERRedactor:
         if response.status_code != 200:
             raise RuntimeError(f"NER API error {response.status_code}: {response.text[:300]}")
 
+        spans_to_redact = []
         for entity in response.json():
             label = entity.get('entity_group', entity.get('entity', ''))
             label = label.replace('B-', '').replace('I-', '')
+
             if label in ['PER', 'ORG', 'LOC']:
                 spans_to_redact.append((entity['start'], entity['end'], label))
                 stats[label] += 1
 
         spans_to_redact.sort(key=lambda x: x[0], reverse=True)
-        
+
         redacted_text = list(safe_text)
         for start, end, label in spans_to_redact:
             redacted_text[start:end] = f"<{label}>"
-        
+
         final_text = "".join(redacted_text)
 
         # 1. OCR-Proof Email Fallback (Catches spaces before/after @)
         email_pattern = r'[a-zA-Z0-9._%+-]+\s*@\s*[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
         stats["EMAIL"] += len(re.findall(email_pattern, final_text))
         final_text = re.sub(email_pattern, "<EMAIL>", final_text)
-        
+
         # 2. URL Fallback (Catches GitHub, LinkedIn, etc.)
         url_pattern = r'(?:https?://)?(?:www\.)?(?:linkedin\.com|github\.com)\S+|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/\S+'
         stats["URL"] += len(re.findall(url_pattern, final_text))
@@ -64,10 +72,11 @@ class NERRedactor:
 
         stats["SSN"] += len(re.findall(ssn_pattern, final_text))
         final_text = re.sub(ssn_pattern, "<SSN>", final_text)
-        
+
         stats["CREDIT_CARD"] += len(re.findall(cc_pattern, final_text))
         final_text = re.sub(cc_pattern, "<CREDIT_CARD>", final_text)
-        
+
         return final_text, stats
+
 
 ner_redactor = NERRedactor()
